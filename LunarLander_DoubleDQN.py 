@@ -1,0 +1,580 @@
+import random
+import numpy as np
+import gymnasium as gym
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+
+# ============================================================
+# 1. GPU CONFIGURATION
+# ============================================================
+
+if not torch.cuda.is_available():
+    raise RuntimeError(
+        "CUDA is unavailable. Check NVIDIA drivers and PyTorch CUDA."
+    )
+
+device = torch.device("cuda:0")
+
+print("=" * 65)
+print("LUNAR LANDER - GPU DOUBLE DQN")
+print("=" * 65)
+print("GPU:", torch.cuda.get_device_name(0))
+print("CUDA:", torch.version.cuda)
+print("PyTorch:", torch.__version__)
+print(
+    "GPU Memory:",
+    round(
+        torch.cuda.get_device_properties(0).total_memory / 1024**3,
+        2
+    ),
+    "GB"
+)
+print("=" * 65)
+
+
+# ============================================================
+# 2. RANDOM SEEDS
+# ============================================================
+
+SEED = 42
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+torch.cuda.manual_seed_all(SEED)
+
+
+# ============================================================
+# 3. Q-NETWORK
+# ============================================================
+
+class QNetwork(nn.Module):
+
+    def __init__(self, state_dim, action_dim):
+
+        super().__init__()
+
+        self.net = nn.Sequential(
+
+            nn.Linear(state_dim, 128),
+            nn.ReLU(),
+
+            nn.Linear(128, 128),
+            nn.ReLU(),
+
+            nn.Linear(128, action_dim)
+
+        )
+
+    def forward(self, x):
+
+        return self.net(x)
+
+
+# ============================================================
+# 4. GPU REPLAY BUFFER
+# ============================================================
+
+class GPUReplayBuffer:
+
+    def __init__(self, capacity, state_dim, device):
+
+        self.capacity = capacity
+        self.device = device
+
+        self.position = 0
+        self.size = 0
+
+        self.states = torch.zeros(
+            (capacity, state_dim),
+            dtype=torch.float32,
+            device=device
+        )
+
+        self.actions = torch.zeros(
+            capacity,
+            dtype=torch.long,
+            device=device
+        )
+
+        self.rewards = torch.zeros(
+            capacity,
+            dtype=torch.float32,
+            device=device
+        )
+
+        self.next_states = torch.zeros(
+            (capacity, state_dim),
+            dtype=torch.float32,
+            device=device
+        )
+
+        self.terminated = torch.zeros(
+            capacity,
+            dtype=torch.float32,
+            device=device
+        )
+
+    def push(
+        self,
+        state,
+        action,
+        reward,
+        next_state,
+        terminated
+    ):
+
+        self.states[self.position] = torch.as_tensor(
+            state,
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        self.actions[self.position] = action
+        self.rewards[self.position] = reward
+
+        self.next_states[self.position] = torch.as_tensor(
+            next_state,
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        self.terminated[self.position] = float(terminated)
+
+        self.position = (self.position + 1) % self.capacity
+
+        self.size = min(
+            self.size + 1,
+            self.capacity
+        )
+
+    def sample(self, batch_size):
+
+        indices = torch.randint(
+            0,
+            self.size,
+            (batch_size,),
+            device=self.device
+        )
+
+        return (
+            self.states[indices],
+            self.actions[indices],
+            self.rewards[indices],
+            self.next_states[indices],
+            self.terminated[indices]
+        )
+
+
+# ============================================================
+# 5. ENVIRONMENT CONFIGURATION
+# ============================================================
+
+env = gym.make("LunarLander-v3")
+
+state_dim = env.observation_space.shape[0]
+action_dim = env.action_space.n
+
+print("\nEnvironment: LunarLander-v3")
+print("State dimensions:", state_dim)
+print("Available actions:", action_dim)
+
+
+# ============================================================
+# 6. INITIALIZE NETWORKS
+# ============================================================
+
+policy_net = QNetwork(
+    state_dim,
+    action_dim
+).to(device)
+
+target_net = QNetwork(
+    state_dim,
+    action_dim
+).to(device)
+
+target_net.load_state_dict(
+    policy_net.state_dict()
+)
+
+target_net.eval()
+
+
+# ============================================================
+# 7. OPTIMIZER AND REPLAY MEMORY
+# ============================================================
+
+optimizer = optim.Adam(
+    policy_net.parameters(),
+    lr=5e-4
+)
+
+memory = GPUReplayBuffer(
+    capacity=50_000,
+    state_dim=state_dim,
+    device=device
+)
+
+
+# ============================================================
+# 8. HYPERPARAMETERS
+# ============================================================
+
+EPISODES = 450
+
+BATCH_SIZE = 64
+
+GAMMA = 0.99
+
+EPSILON = 1.0
+EPSILON_MIN = 0.01
+EPSILON_DECAY = 0.99
+
+TAU = 0.005
+
+episode_scores = []
+loss_history = []
+
+
+# ============================================================
+# 9. DOUBLE DQN TRAINING
+# ============================================================
+
+print("\nStarting GPU-based Double DQN training...\n")
+
+policy_net.train()
+
+for episode in range(EPISODES):
+
+    state, _ = env.reset(seed=SEED + episode)
+
+    total_reward = 0
+    done = False
+
+    while not done:
+
+        # ----------------------------------------------------
+        # ACTION SELECTION
+        # ----------------------------------------------------
+
+        if random.random() < EPSILON:
+
+            action = env.action_space.sample()
+
+        else:
+
+            with torch.no_grad():
+
+                state_t = torch.as_tensor(
+                    state,
+                    dtype=torch.float32,
+                    device=device
+                ).unsqueeze(0)
+
+                q_values = policy_net(state_t)
+
+                action = q_values.argmax(
+                    dim=1
+                ).item()
+
+        # ----------------------------------------------------
+        # ENVIRONMENT INTERACTION
+        # ----------------------------------------------------
+
+        next_state, reward, terminated, truncated, _ = (
+            env.step(action)
+        )
+
+        done = terminated or truncated
+
+        memory.push(
+            state,
+            action,
+            reward,
+            next_state,
+            terminated
+        )
+
+        state = next_state
+
+        total_reward += reward
+
+        # ----------------------------------------------------
+        # GPU TRAINING
+        # ----------------------------------------------------
+
+        if memory.size >= BATCH_SIZE:
+
+            (
+                states,
+                actions,
+                rewards,
+                next_states,
+                terminated_batch
+            ) = memory.sample(BATCH_SIZE)
+
+            # Current Q-values
+
+            current_q = policy_net(states).gather(
+                1,
+                actions.unsqueeze(1)
+            ).squeeze(1)
+
+            # ------------------------------------------------
+            # DOUBLE DQN TARGET CALCULATION
+            # ------------------------------------------------
+
+            with torch.no_grad():
+
+                # Policy network selects next action
+
+                best_next_actions = policy_net(
+                    next_states
+                ).argmax(
+                    dim=1,
+                    keepdim=True
+                )
+
+                # Target network evaluates selected action
+
+                max_next_q = target_net(
+                    next_states
+                ).gather(
+                    1,
+                    best_next_actions
+                ).squeeze(1)
+
+                target_q = (
+                    rewards
+                    + GAMMA * max_next_q
+                    * (1 - terminated_batch)
+                )
+
+            # ------------------------------------------------
+            # LOSS AND BACKPROPAGATION
+            # ------------------------------------------------
+
+            loss = nn.SmoothL1Loss()(
+                current_q,
+                target_q
+            )
+
+            optimizer.zero_grad(
+                set_to_none=True
+            )
+
+            loss.backward()
+
+            torch.nn.utils.clip_grad_norm_(
+                policy_net.parameters(),
+                max_norm=10.0
+            )
+
+            optimizer.step()
+
+            loss_history.append(
+                loss.item()
+            )
+
+            # ------------------------------------------------
+            # SOFT TARGET NETWORK UPDATE
+            # ------------------------------------------------
+
+            with torch.no_grad():
+
+                for target_param, policy_param in zip(
+                    target_net.parameters(),
+                    policy_net.parameters()
+                ):
+
+                    target_param.lerp_(
+                        policy_param,
+                        TAU
+                    )
+
+    # --------------------------------------------------------
+    # EPSILON DECAY
+    # --------------------------------------------------------
+
+    EPSILON = max(
+        EPSILON_MIN,
+        EPSILON * EPSILON_DECAY
+    )
+
+    episode_scores.append(
+        total_reward
+    )
+
+    # --------------------------------------------------------
+    # TRAINING MONITORING
+    # --------------------------------------------------------
+
+    if (episode + 1) % 10 == 0:
+
+        recent_avg = np.mean(
+            episode_scores[-10:]
+        )
+
+        avg_loss = (
+            np.mean(loss_history[-100:])
+            if loss_history else 0
+        )
+
+        gpu_memory = (
+            torch.cuda.memory_allocated() / 1024**2
+        )
+
+        print(
+            f"Episode {episode + 1}/{EPISODES} | "
+            f"Score: {total_reward:.1f} | "
+            f"Average Score: {recent_avg:.1f} | "
+            f"Epsilon: {EPSILON:.3f} | "
+            f"Loss: {avg_loss:.5f} | "
+            f"GPU Memory: {gpu_memory:.1f} MB"
+        )
+
+    # Save a checkpoint every 50 episodes
+
+    if (episode + 1) % 50 == 0:
+
+        torch.save(
+            policy_net.state_dict(),
+            "lunar_lander_checkpoint.pth"
+        )
+
+        print("Checkpoint saved.")
+
+
+# ============================================================
+# 10. SAVE FINAL MODEL
+# ============================================================
+
+torch.save(
+    {
+        "policy_net": policy_net.state_dict(),
+        "state_dim": state_dim,
+        "action_dim": action_dim
+    },
+    "lunar_lander_double_dqn_gpu.pth"
+)
+
+print("\nTraining completed.")
+print("Final model saved.")
+
+
+# ============================================================
+# 11. TRAINING SUMMARY
+# ============================================================
+
+print("\nTRAINING SUMMARY")
+print("-" * 50)
+
+print("Total episodes:", EPISODES)
+
+print(
+    "Final 10 episode average:",
+    round(np.mean(episode_scores[-10:]), 2)
+)
+
+print(
+    "Final 100 episode average:",
+    round(np.mean(episode_scores[-100:]), 2)
+)
+
+print(
+    "Final epsilon:",
+    round(EPSILON, 4)
+)
+
+print("-" * 50)
+
+env.close()
+
+
+# ============================================================
+# 12. LIVE GRAPHICAL EVALUATION
+# ============================================================
+
+print("\nLaunching LunarLander visual simulation...")
+
+visual_env = gym.make(
+    "LunarLander-v3",
+    render_mode="human"
+)
+
+policy_net.eval()
+
+evaluation_scores = []
+
+for demo in range(5):
+
+    state, _ = visual_env.reset()
+
+    done = False
+    score = 0
+
+    while not done:
+
+        with torch.no_grad():
+
+            state_t = torch.as_tensor(
+                state,
+                dtype=torch.float32,
+                device=device
+            ).unsqueeze(0)
+
+            action = policy_net(
+                state_t
+            ).argmax(
+                dim=1
+            ).item()
+
+        state, reward, terminated, truncated, _ = (
+            visual_env.step(action)
+        )
+
+        done = terminated or truncated
+
+        score += reward
+
+    evaluation_scores.append(
+        score
+    )
+
+    print(
+        f"Landing attempt {demo + 1}: "
+        f"Score = {score:.2f}"
+    )
+
+
+# ============================================================
+# 13. FINAL EVALUATION
+# ============================================================
+
+print("\nFINAL EVALUATION")
+print("-" * 50)
+
+print(
+    "Average evaluation reward:",
+    round(np.mean(evaluation_scores), 2)
+)
+
+print(
+    "Best landing score:",
+    round(max(evaluation_scores), 2)
+)
+
+print(
+    "Successful landings (score >= 200):",
+    sum(score >= 200 for score in evaluation_scores),
+    "/ 5"
+)
+
+print("-" * 50)
+
+visual_env.close()
+
+print("\nGPU DOUBLE DQN EXECUTION FINISHED!")

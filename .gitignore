@@ -1,0 +1,34 @@
+cat > .gitignore <<'EOF'
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# PyTorch and ML models
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.keras
+*.h5
+*.safetensors
+
+# Large datasets
+datasets/
+data/
+*.csv
+*.parquet
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
+EOF
